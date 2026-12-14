@@ -6,6 +6,7 @@ export class HTTPParser {
     this.headers = null;
     this.requestLine = null;
     this.transferEncodingHeaders = [];
+    this.bodySize = 0;
   }
 
   push(chunk) {
@@ -19,15 +20,73 @@ export class HTTPParser {
   }
 
   parseHeaders() {
+    const MAX_HEADERS_SIZE = 16 * 1024;
+
     const headerEnd = this.findHeadersEnd();
 
-    if (headerEnd === -1) return null;
+    if (headerEnd === -1) {
+      if (this.buffer.length > MAX_HEADERS_SIZE) {
+        throw new Error("Headers too large");
+      }
 
-    return this.buffer.subarray(0, headerEnd).toString("utf8").split("\r\n");
+      return null;
+    } else {
+      if (headerEnd > MAX_HEADERS_SIZE) {
+        throw new Error("Headers too large");
+      }
+    }
+
+    const headers = this.buffer
+      .subarray(0, headerEnd)
+      .toString("utf8")
+      .split("\r\n");
+
+    if (
+      headers.slice(1).some((h) => {
+        const colonIndex = h.indexOf(":");
+
+        return colonIndex <= 0;
+      })
+    ) {
+      throw new Error("Invalid header");
+    }
+
+    if (
+      headers
+        .slice(1)
+        .some((h) => !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(h.split(":")[0]))
+    ) {
+      throw new Error("Invalid header");
+    }
+
+    return headers;
   }
 
   parseRequestLine(line) {
-    const [method, path, version] = line.split(" ");
+    const parts = line.split(" ");
+
+    if (parts.length !== 3) {
+      throw new Error("Invalid request line");
+    }
+
+    const [method, path, version] = parts;
+
+    if (!method || !path || !version) {
+      throw new Error("Invalid request line");
+    }
+
+    if (version !== "HTTP/1.1") {
+      throw new Error("Invalid version");
+    }
+
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(method)) {
+      throw new Error("Invalid method");
+    }
+
+    if (!/^\/\S*$/.test(path)) {
+      throw new Error("Invalid request target");
+    }
+
     return {
       method,
       path,
@@ -36,6 +95,8 @@ export class HTTPParser {
   }
 
   parse() {
+    const MAX_BODY_SIZE = 10 * 1024 * 1024;
+
     if (this.state === "headers") {
       this.headers = this.parseHeaders();
 
@@ -48,9 +109,27 @@ export class HTTPParser {
         h.toLowerCase().startsWith("content-length:"),
       );
 
+      const contentLengthValue = contentLengthHeaders[0]
+        ? contentLengthHeaders[0].split(":")[1].trim()
+        : "0";
+
       this.transferEncodingHeaders = this.headers.filter((h) =>
         h.toLowerCase().startsWith("transfer-encoding:"),
       );
+
+      if (!/^\d+$/.test(contentLengthValue)) {
+        throw new Error("Invalid Content-Length");
+      }
+
+      const contentLength = Number(contentLengthValue);
+
+      if (contentLengthHeaders.length > 1) {
+        throw new Error("Invalid request");
+      }
+
+      if (!Number.isSafeInteger(contentLength)) {
+        throw new Error("Invalid Content-Length");
+      }
 
       if (
         contentLengthHeaders.length > 0 &&
@@ -59,16 +138,8 @@ export class HTTPParser {
         throw new Error("Invalid request");
       }
 
-      if (contentLengthHeaders.length > 1) {
-        throw new Error("Invalid request");
-      }
-
-      const contentLength = contentLengthHeaders[0]
-        ? Number(contentLengthHeaders[0].split(":")[1].trim())
-        : 0;
-
-      if (!Number.isInteger(contentLength) || contentLength < 0) {
-        throw new Error("Invalid Content-Length");
+      if (contentLength > MAX_BODY_SIZE) {
+        throw new Error("Body too large");
       }
 
       this.requestLine = this.parseRequestLine(this.headers[0]);
@@ -123,6 +194,7 @@ export class HTTPParser {
             body,
           };
 
+          this.bodySize = 0;
           this.state = "headers";
           this.chunks = [];
           this.headers = null;
@@ -131,6 +203,11 @@ export class HTTPParser {
           return request;
         }
 
+        if (this.bodySize + result.data.length > MAX_BODY_SIZE) {
+          throw new Error("Body too large");
+        }
+
+        this.bodySize += result.data.length;
         this.chunks.push(result.data);
       }
     }
@@ -142,7 +219,17 @@ export class HTTPParser {
     if (firstSeparatorIdx === -1) return null;
 
     const hexData = this.buffer.toString().slice(0, firstSeparatorIdx);
+    const isValid = /^[0-9A-Fa-f]+$/.test(hexData);
+
+    if (!isValid) {
+      throw new Error("Invalid chunk size");
+    }
+
     const num = parseInt(hexData, 16);
+
+    if (!Number.isSafeInteger(num)) {
+      throw new Error("Invalid chunk size");
+    }
 
     return num;
   }
