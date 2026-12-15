@@ -1,6 +1,28 @@
 import net from "node:net";
 import { HTTPParser } from "./parse.js";
-import { HTTPResponse } from "./response.js";
+import { Router } from "./router.js";
+import { HttpResponse } from "./response.js";
+
+const router = new Router();
+
+router.get("/", () => {
+  return new HttpResponse(
+    200,
+    { "Content-Type": "text/plain" },
+    "Hello from server",
+  );
+});
+
+router.get("/users", () => {
+  return new HttpResponse(
+    200,
+    { "Content-Type": "application/json" },
+    JSON.stringify([
+      { id: 1, name: "Alex" },
+      { id: 2, name: "John" },
+    ]),
+  );
+});
 
 const server = net.createServer((socket) => {
   const parser = new HTTPParser();
@@ -13,11 +35,8 @@ const server = net.createServer((socket) => {
 
       if (!request) break;
 
-      const response = new HTTPResponse(
-        200,
-        { "Content-Type": "text/plain" },
-        "Hello from server",
-      );
+      const response = router.handle(request);
+      const responseBuffer = response.build();
 
       const connectionHeader = request.headers.find((header) =>
         header.toLowerCase().startsWith("connection:"),
@@ -27,11 +46,11 @@ const server = net.createServer((socket) => {
         connectionHeader?.split(":")[1].trim().toLowerCase() === "close";
 
       if (shouldClose) {
-        socket.end(response.build());
+        socket.end(responseBuffer);
         break;
       }
 
-      socket.write(response.build());
+      socket.write(responseBuffer);
     }
   });
 });
