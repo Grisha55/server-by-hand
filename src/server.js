@@ -1,11 +1,60 @@
-import net from 'node:net';
+import net from "node:net";
+import { HTTPParser } from "./parse.js";
+import { Router } from "./router.js";
+import { HttpResponse } from "./response.js";
+
+const router = new Router();
+
+router.get("/", () => {
+  return new HttpResponse(
+    200,
+    { "Content-Type": "text/plain" },
+    "Hello from server",
+  );
+});
+
+router.get("/users", () => {
+  return new HttpResponse(
+    200,
+    { "Content-Type": "application/json" },
+    JSON.stringify([
+      { id: 1, name: "Alex" },
+      { id: 2, name: "John" },
+    ]),
+  );
+});
 
 const server = net.createServer((socket) => {
-  socket.on('data', (chunk) => {
-    socket.write(chunk);
+  const parser = new HTTPParser();
+
+  socket.on("data", (chunk) => {
+    parser.push(chunk);
+
+    while (true) {
+      const request = parser.parse();
+
+      if (!request) break;
+
+      const response = router.handle(request);
+      const responseBuffer = response.build();
+
+      const connectionHeader = request.headers.find((header) =>
+        header.toLowerCase().startsWith("connection:"),
+      );
+
+      const shouldClose =
+        connectionHeader?.split(":")[1].trim().toLowerCase() === "close";
+
+      if (shouldClose) {
+        socket.end(responseBuffer);
+        break;
+      }
+
+      socket.write(responseBuffer);
+    }
   });
-})
+});
 
 server.listen(8080, () => {
-  console.log('Server is running on port 8080');
-})
+  console.log("Server is running on port 8080");
+});
