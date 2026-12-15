@@ -6,7 +6,7 @@ const STATUS_CODES = {
   500: 'Internal Server Error',
 };
 
-export class HttpResponse {
+export class HTTPResponse {
   constructor(statusCode, headers, body) {
     this.statusCode = statusCode;
     this.headers = headers;
