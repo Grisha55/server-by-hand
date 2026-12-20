@@ -1,4 +1,4 @@
-import { HttpResponse } from "./response.js";
+import { HTTPResponse } from "./response.js";
 
 export class Router {
   constructor() {
@@ -30,9 +30,9 @@ export class Router {
 
     const methods = allowedRoutes.map(r => r.split(' ')[0]);
 
-    if (!hasPath) return new HttpResponse(404, { "Content-Type": "text/plain" }, "Not found");
+    if (!hasPath) return new HTTPResponse(404, { "Content-Type": "text/plain" }, "Not found");
 
-    if (!handler) return new HttpResponse(405, {'Allow': methods.join(', ')}, 'Not allowed path');
+    if (!handler) return new HTTPResponse(405, {'Allow': methods.join(', ')}, 'Not allowed path');
 
     return handler(request);
   }
