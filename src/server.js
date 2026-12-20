@@ -1,12 +1,12 @@
 import net from "node:net";
 import { HTTPParser } from "./parse.js";
 import { Router } from "./router.js";
-import { HttpResponse } from "./response.js";
+import { HTTPResponse } from "./response.js";
 
 const router = new Router();
 
 router.get("/", () => {
-  return new HttpResponse(
+  return new HTTPResponse(
     200,
     { "Content-Type": "text/plain" },
     "Hello from server",
@@ -14,7 +14,7 @@ router.get("/", () => {
 });
 
 router.get("/users", () => {
-  return new HttpResponse(
+  return new HTTPResponse(
     200,
     { "Content-Type": "application/json" },
     JSON.stringify([
