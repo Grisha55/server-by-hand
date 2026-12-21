@@ -1,7 +1,7 @@
-import net from 'node:net';
+import net from "node:net";
 
 const socket = net.connect({
-  host: 'localhost',
+  host: "localhost",
   port: 8080,
 });
 
@@ -11,108 +11,115 @@ let contentLength = null;
 
 let response = null;
 
-socket.on('connect', () => {
+socket.on("connect", () => {
   socket.write(
-    'GET /users HTTP/1.1\r\n' +
-      'Host: localhost:8080\r\n' +
-      'Connection: close\r\n' +
-      '\r\n',
+    "GET /users HTTP/1.1\r\n" +
+      "Host: localhost:8080\r\n" +
+      "\r\n" +
+      "GET / HTTP/1.1\r\n" +
+      "Host: localhost:8080\r\n" +
+      "Connection: close\r\n" +
+      "\r\n",
   );
 });
 
-socket.on('data', (chunk) => {
+socket.on("data", (chunk) => {
   responseBuffer = Buffer.concat([responseBuffer, chunk]);
 
-  // Этап 1. Разбираем Headers
-  if (!headersParsed) {
-    const separatorIdx = responseBuffer.indexOf(
-      Buffer.from('\r\n\r\n'),
-    );
+  while (true) {
+    // Этап 1. Разбираем Headers
+    if (!headersParsed) {
+      const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
 
-    if (separatorIdx === -1) return;
+      if (separatorIdx === -1) break;
 
-    const headersBuffer = responseBuffer.subarray(0, separatorIdx);
-    const lines = headersBuffer.toString().split('\r\n');
+      const bodyStart = separatorIdx + 4;
 
-    const statusLine = lines[0];
-    const [httpVersion, statusCode, ...statusTextParts] =
-      statusLine.split(' ');
+      const headersBuffer = responseBuffer.subarray(0, separatorIdx);
+      const lines = headersBuffer.toString().split("\r\n");
 
-    const statusText = statusTextParts.join(' ');
+      const statusLine = lines[0];
+      const [httpVersion, statusCode, ...statusTextParts] =
+        statusLine.split(" ");
 
-    const headerLines = lines.slice(1);
+      const statusText = statusTextParts.join(" ");
 
-    const headersArr = headerLines.map((line) => {
-      const firstIdx = line.indexOf(':');
+      const headerLines = lines.slice(1);
 
-      if (firstIdx === -1) {
-        throw new Error('Invalid response header');
+      const headersArr = headerLines.map((line) => {
+        const firstIdx = line.indexOf(":");
+
+        if (firstIdx === -1) {
+          throw new Error("Invalid response header");
+        }
+
+        const name = line.slice(0, firstIdx).trim();
+        const value = line.slice(firstIdx + 1).trim();
+
+        return { name, value };
+      });
+
+      const contentLengthHeader = headersArr.find(
+        (header) => header.name.toLowerCase() === "content-length",
+      );
+
+      if (!contentLengthHeader) {
+        throw new Error("Content-Length header is missing");
       }
 
-      const name = line.slice(0, firstIdx).trim();
-      const value = line.slice(firstIdx + 1).trim();
+      contentLength = Number(contentLengthHeader.value);
 
-      return { name, value };
-    });
+      if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
+        throw new Error("Invalid Content-Length");
+      }
 
-    const contentLengthHeader = headersArr.find(
-      (header) => header.name.toLowerCase() === 'content-length',
-    );
+      response = {
+        httpVersion,
+        statusCode: Number(statusCode),
+        statusText,
+        headers: headersArr,
+        body: null,
+      };
 
-    if (!contentLengthHeader) {
-      throw new Error('Content-Length header is missing');
+      headersParsed = true;
     }
 
-    contentLength = Number(contentLengthHeader.value);
+    // Этап 2. Проверяем полноту Body
+    if (headersParsed) {
+      const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
 
-    if (!Number.isSafeInteger(contentLength) || contentLength < 0) {
-      throw new Error('Invalid Content-Length');
+      const bodyStart = separatorIdx + 4;
+
+      const bodyEnd = bodyStart + contentLength;
+
+      if (responseBuffer.length < bodyEnd) {
+        break;
+      }
+
+      const body = responseBuffer.subarray(bodyStart, bodyEnd);
+
+      response.body = body;
+
+      console.log(response);
+      console.log("Body:", response.body.toString());
+
+      // Этап 3. Удаляем обработанный Response
+      responseBuffer = responseBuffer.subarray(bodyEnd);
+
+      // Этап 4. Сбрасываем состояние
+      headersParsed = false;
+      contentLength = null;
+      response = null;
     }
-
-    response = {
-      httpVersion,
-      statusCode: Number(statusCode),
-      statusText,
-      headers: headersArr,
-      body: null,
-    };
-
-    headersParsed = true;
-  }
-
-  // Этап 2. Проверяем полноту Body
-  if (headersParsed) {
-    const separatorIdx = responseBuffer.indexOf(
-      Buffer.from('\r\n\r\n'),
-    );
-
-    const bodyStart = separatorIdx + 4;
-
-    const body = responseBuffer.subarray(bodyStart);
-
-    if (body.length < contentLength) {
-      return;
-    }
-
-    if (body.length > contentLength) {
-      throw new Error('Unexpected extra bytes after response body');
-    }
-
-    response.body = body;
-
-    console.log(response);
-    console.log('Body:', response.body.toString());
-
-    socket.end();
   }
 });
 
-socket.on('end', () => {
-  if (!headersParsed || !response || response.body === null) {
-    console.error('Connection closed before complete HTTP response');
+socket.on("end", () => {
+  if (headersParsed || responseBuffer.length > 0) {
+    console.error("Connection closed before complete HTTP response");
   }
 });
 
-socket.on('error', (error) => {
-  console.error('Socket error:', error.message);
+socket.on("error", (error) => {
+  console.error("Socket error:", error.message);
 });
