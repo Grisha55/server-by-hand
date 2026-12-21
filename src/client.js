@@ -8,10 +8,26 @@ const socket = net.connect({
 let responseBuffer = Buffer.alloc(0);
 let headersParsed = false;
 let contentLength = null;
-
 let response = null;
 
+let requestTimeout;
+
+let responsesReceived = 0;
+const expectedResponses = 2;
+
 socket.on("connect", () => {
+  // Общий таймаут ожидания всех HTTP-ответов
+  requestTimeout = setTimeout(() => {
+    console.error("HTTP response timeout");
+    socket.destroy();
+  }, 10000);
+
+  // Таймаут бездействия TCP-сокета
+  socket.setTimeout(5000, () => {
+    console.error("Socket inactivity timeout");
+    socket.destroy();
+  });
+
   socket.write(
     "GET /users HTTP/1.1\r\n" +
       "Host: localhost:8080\r\n" +
@@ -32,8 +48,6 @@ socket.on("data", (chunk) => {
       const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
 
       if (separatorIdx === -1) break;
-
-      const bodyStart = separatorIdx + 4;
 
       const headersBuffer = responseBuffer.subarray(0, separatorIdx);
       const lines = headersBuffer.toString().split("\r\n");
@@ -89,7 +103,6 @@ socket.on("data", (chunk) => {
       const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
 
       const bodyStart = separatorIdx + 4;
-
       const bodyEnd = bodyStart + contentLength;
 
       if (responseBuffer.length < bodyEnd) {
@@ -103,6 +116,12 @@ socket.on("data", (chunk) => {
       console.log(response);
       console.log("Body:", response.body.toString());
 
+      responsesReceived++;
+
+      if (responsesReceived === expectedResponses) {
+        clearTimeout(requestTimeout);
+      }
+
       // Этап 3. Удаляем обработанный Response
       responseBuffer = responseBuffer.subarray(bodyEnd);
 
@@ -115,11 +134,18 @@ socket.on("data", (chunk) => {
 });
 
 socket.on("end", () => {
+  clearTimeout(requestTimeout);
+
   if (headersParsed || responseBuffer.length > 0) {
     console.error("Connection closed before complete HTTP response");
+  } else if (responsesReceived !== expectedResponses) {
+    console.error(
+      `Expected ${expectedResponses} responses, received ${responsesReceived}`,
+    );
   }
 });
 
 socket.on("error", (error) => {
+  clearTimeout(requestTimeout);
   console.error("Socket error:", error.message);
 });
