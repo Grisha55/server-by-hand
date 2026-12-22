@@ -27,9 +27,10 @@ router.get("/users", () => {
 const server = net.createServer((socket) => {
   const parser = new HTTPParser();
 
-  socket.on("data", (chunk) => {
-    parser.push(chunk);
+  let isBackpressured = false;
+  let isClosing = false;
 
+  function processRequest() {
     while (true) {
       const request = parser.parse();
 
@@ -46,12 +47,38 @@ const server = net.createServer((socket) => {
         connectionHeader?.split(":")[1].trim().toLowerCase() === "close";
 
       if (shouldClose) {
+        isClosing = true;
         socket.end(responseBuffer);
         break;
       }
 
-      socket.write(responseBuffer);
+      const canContinue = socket.write(responseBuffer);
+
+      if (!canContinue) {
+        isBackpressured = true;
+        socket.pause();
+
+        socket.once("drain", () => {
+          if (socket.destroyed) return;
+
+          isBackpressured = false;
+          socket.resume();
+          processRequest();
+        });
+
+        break;
+      }
     }
+  }
+
+  socket.on("data", (chunk) => {
+    if (isClosing) return;
+
+    parser.push(chunk);
+
+    if (isBackpressured) return;
+
+    processRequest();
   });
 });
 
