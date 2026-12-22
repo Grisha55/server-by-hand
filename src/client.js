@@ -16,6 +16,16 @@ let requestTimeout;
 
 let responsesReceived = 0;
 
+let isFinished = false;
+
+function finish() {
+  if (isFinished) return;
+
+  isFinished = true;
+
+  clearTimeout(requestTimeout);
+}
+
 // Методы запросов в порядке отправки
 const requestMethods = ["GET"];
 const expectedResponses = requestMethods.length;
@@ -42,6 +52,8 @@ socket.on("connect", () => {
 });
 
 socket.on("data", (chunk) => {
+  if (isFinished) return;
+
   try {
     responseBuffer = Buffer.concat([responseBuffer, chunk]);
 
@@ -122,10 +134,6 @@ socket.on("data", (chunk) => {
 
           responsesReceived++;
 
-          if (responsesReceived === expectedResponses) {
-            clearTimeout(requestTimeout);
-          }
-
           responseBuffer = responseBuffer.subarray(separatorIdx + 4);
 
           headersParsed = false;
@@ -133,6 +141,11 @@ socket.on("data", (chunk) => {
           isChunked = false;
           isCloseDelimited = false;
           response = null;
+
+          if (responsesReceived === expectedResponses) {
+            finish();
+            break;
+          }
 
           continue;
         }
@@ -272,10 +285,6 @@ socket.on("data", (chunk) => {
 
         responsesReceived++;
 
-        if (responsesReceived === expectedResponses) {
-          clearTimeout(requestTimeout);
-        }
-
         // Этап 3. Удаляем обработанный Body
         responseBuffer = responseBuffer.subarray(bodyEnd);
 
@@ -285,19 +294,22 @@ socket.on("data", (chunk) => {
         isChunked = false;
         isCloseDelimited = false;
         response = null;
+
+        if (responsesReceived === expectedResponses) {
+          finish();
+          break;
+        }
       }
     }
   } catch (error) {
+    finish();
     console.error("HTTP parsing error:", error.message);
-    clearTimeout(requestTimeout);
     socket.destroy();
   }
 });
 
 socket.on("end", () => {
-  clearTimeout(requestTimeout);
-
-  // Close-delimited Body завершается при закрытии соединения
+  // Close-delimited Body завершается при закрытии TCP-потока
   if (headersParsed && isCloseDelimited) {
     response.body = responseBuffer;
 
@@ -308,6 +320,8 @@ socket.on("end", () => {
 
     responseBuffer = Buffer.alloc(0);
     headersParsed = false;
+    contentLength = null;
+    isChunked = false;
     isCloseDelimited = false;
     response = null;
   } else if (headersParsed || responseBuffer.length > 0) {
@@ -319,14 +333,17 @@ socket.on("end", () => {
       `Expected ${expectedResponses} responses, received ${responsesReceived}`,
     );
   }
+
+  finish();
 });
 
 socket.on("error", (error) => {
-  clearTimeout(requestTimeout);
+  finish();
   console.error("Socket error:", error.message);
 });
 
 socket.on("close", (hadError) => {
-  clearTimeout(requestTimeout);
+  finish();
+
   console.log("Socket closed. Had error:", hadError);
 });
