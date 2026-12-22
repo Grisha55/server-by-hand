@@ -9,6 +9,7 @@ let responseBuffer = Buffer.alloc(0);
 let headersParsed = false;
 let contentLength = null;
 let isChunked = false;
+let isCloseDelimited = false;
 let response = null;
 
 let requestTimeout;
@@ -16,11 +17,11 @@ let requestTimeout;
 let responsesReceived = 0;
 
 // Методы запросов в порядке отправки
-const requestMethods = ["GET", "HEAD"];
+const requestMethods = ["GET"];
 const expectedResponses = requestMethods.length;
 
 socket.on("connect", () => {
-  // Общий таймаут ожидания всех HTTP-ответов
+  // Общий таймаут ожидания HTTP-ответа
   requestTimeout = setTimeout(() => {
     console.error("HTTP response timeout");
     socket.destroy();
@@ -34,9 +35,6 @@ socket.on("connect", () => {
 
   socket.write(
     "GET /users HTTP/1.1\r\n" +
-      "Host: localhost:8080\r\n" +
-      "\r\n" +
-      "HEAD /users HTTP/1.1\r\n" +
       "Host: localhost:8080\r\n" +
       "Connection: close\r\n" +
       "\r\n",
@@ -100,10 +98,7 @@ socket.on("data", (chunk) => {
           response.statusCode !== 101;
 
         if (isInformational) {
-          // Удаляем только Headers промежуточного ответа
           responseBuffer = responseBuffer.subarray(separatorIdx + 4);
-
-          // Сбрасываем состояние
           response = null;
 
           continue;
@@ -131,13 +126,12 @@ socket.on("data", (chunk) => {
             clearTimeout(requestTimeout);
           }
 
-          // Удаляем обработанный Response вместе с Headers
           responseBuffer = responseBuffer.subarray(separatorIdx + 4);
 
-          // Сбрасываем состояние
           headersParsed = false;
           contentLength = null;
           isChunked = false;
+          isCloseDelimited = false;
           response = null;
 
           continue;
@@ -163,6 +157,7 @@ socket.on("data", (chunk) => {
           }
 
           isChunked = true;
+          isCloseDelimited = false;
         } else if (contentLengthHeader) {
           contentLength = Number(contentLengthHeader.value);
 
@@ -175,24 +170,28 @@ socket.on("data", (chunk) => {
           }
 
           isChunked = false;
+          isCloseDelimited = false;
         } else {
-          throw new Error("Unknown way to determine the end of Body");
+          isCloseDelimited = true;
         }
 
         headersParsed = true;
+
+        // Удаляем Headers, оставляем только Body
+        responseBuffer = responseBuffer.subarray(separatorIdx + 4);
       }
 
       // Этап 2. Проверяем полноту Body
       if (headersParsed) {
-        const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
-        const bodyStart = separatorIdx + 4;
+        // Close-delimited: ждём закрытия TCP-соединения
+        if (isCloseDelimited) break;
 
         let body;
         let bodyEnd;
 
         if (isChunked) {
           const chunks = [];
-          let position = bodyStart;
+          let position = 0;
           let isComplete = false;
 
           while (true) {
@@ -257,13 +256,13 @@ socket.on("data", (chunk) => {
 
           body = Buffer.concat(chunks);
         } else {
-          bodyEnd = bodyStart + contentLength;
+          bodyEnd = contentLength;
 
           if (responseBuffer.length < bodyEnd) {
             break;
           }
 
-          body = responseBuffer.subarray(bodyStart, bodyEnd);
+          body = responseBuffer.subarray(0, bodyEnd);
         }
 
         response.body = body;
@@ -277,13 +276,14 @@ socket.on("data", (chunk) => {
           clearTimeout(requestTimeout);
         }
 
-        // Этап 3. Удаляем обработанный Response
+        // Этап 3. Удаляем обработанный Body
         responseBuffer = responseBuffer.subarray(bodyEnd);
 
         // Этап 4. Сбрасываем состояние
         headersParsed = false;
         contentLength = null;
         isChunked = false;
+        isCloseDelimited = false;
         response = null;
       }
     }
@@ -297,9 +297,24 @@ socket.on("data", (chunk) => {
 socket.on("end", () => {
   clearTimeout(requestTimeout);
 
-  if (headersParsed || responseBuffer.length > 0) {
+  // Close-delimited Body завершается при закрытии соединения
+  if (headersParsed && isCloseDelimited) {
+    response.body = responseBuffer;
+
+    console.log(response);
+    console.log("Body:", response.body.toString());
+
+    responsesReceived++;
+
+    responseBuffer = Buffer.alloc(0);
+    headersParsed = false;
+    isCloseDelimited = false;
+    response = null;
+  } else if (headersParsed || responseBuffer.length > 0) {
     console.error("Connection closed before complete HTTP response");
-  } else if (responsesReceived !== expectedResponses) {
+  }
+
+  if (responsesReceived !== expectedResponses) {
     console.error(
       `Expected ${expectedResponses} responses, received ${responsesReceived}`,
     );
