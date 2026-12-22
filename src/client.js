@@ -14,7 +14,10 @@ let response = null;
 let requestTimeout;
 
 let responsesReceived = 0;
-const expectedResponses = 2;
+
+// Методы запросов в порядке отправки
+const requestMethods = ["GET", "HEAD"];
+const expectedResponses = requestMethods.length;
 
 socket.on("connect", () => {
   // Общий таймаут ожидания всех HTTP-ответов
@@ -33,7 +36,7 @@ socket.on("connect", () => {
     "GET /users HTTP/1.1\r\n" +
       "Host: localhost:8080\r\n" +
       "\r\n" +
-      "GET / HTTP/1.1\r\n" +
+      "HEAD /users HTTP/1.1\r\n" +
       "Host: localhost:8080\r\n" +
       "Connection: close\r\n" +
       "\r\n",
@@ -41,190 +44,238 @@ socket.on("connect", () => {
 });
 
 socket.on("data", (chunk) => {
-  responseBuffer = Buffer.concat([responseBuffer, chunk]);
+  try {
+    responseBuffer = Buffer.concat([responseBuffer, chunk]);
 
-  while (true) {
-    // Этап 1. Разбираем Headers
-    if (!headersParsed) {
-      const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
+    while (true) {
+      // Этап 1. Разбираем Headers
+      if (!headersParsed) {
+        const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
 
-      if (separatorIdx === -1) break;
+        if (separatorIdx === -1) break;
 
-      const headersBuffer = responseBuffer.subarray(0, separatorIdx);
-      const lines = headersBuffer.toString().split("\r\n");
+        const headersBuffer = responseBuffer.subarray(0, separatorIdx);
+        const lines = headersBuffer.toString().split("\r\n");
 
-      const statusLine = lines[0];
-      const [httpVersion, statusCode, ...statusTextParts] =
-        statusLine.split(" ");
+        const statusLine = lines[0];
+        const [httpVersion, statusCode, ...statusTextParts] =
+          statusLine.split(" ");
 
-      const statusText = statusTextParts.join(" ");
+        const statusText = statusTextParts.join(" ");
 
-      const headerLines = lines.slice(1);
+        const headerLines = lines.slice(1);
 
-      const headersArr = headerLines.map((line) => {
-        const firstIdx = line.indexOf(":");
+        const headersArr = headerLines.map((line) => {
+          const firstIdx = line.indexOf(":");
 
-        if (firstIdx === -1) {
-          throw new Error("Invalid response header");
-        }
+          if (firstIdx === -1) {
+            throw new Error("Invalid response header");
+          }
 
-        const name = line.slice(0, firstIdx).trim();
-        const value = line.slice(firstIdx + 1).trim();
+          const name = line.slice(0, firstIdx).trim();
+          const value = line.slice(firstIdx + 1).trim();
 
-        return { name, value };
-      });
-
-      const transferEncodingHeader = headersArr.find(
-        (header) => header.name.toLowerCase() === "transfer-encoding",
-      );
-
-      const contentLengthHeader = headersArr.find(
-        (header) => header.name.toLowerCase() === "content-length",
-      );
-
-      if (transferEncodingHeader && contentLengthHeader) {
-        throw new Error(
-          "Response cannot contain both Transfer-Encoding and Content-Length",
-        );
-      }
-
-      if (transferEncodingHeader) {
-        if (transferEncodingHeader.value.toLowerCase() !== "chunked") {
-          throw new Error("Unsupported Transfer-Encoding");
-        }
-
-        isChunked = true;
-      } else if (contentLengthHeader) {
-        contentLength = Number(contentLengthHeader.value);
+          return { name, value };
+        });
 
         if (
-          !/^\d+$/.test(contentLengthHeader.value) ||
-          !Number.isSafeInteger(contentLength) ||
-          contentLength < 0
+          httpVersion !== "HTTP/1.1" ||
+          !/^\d{3}$/.test(statusCode) ||
+          statusText.length === 0
         ) {
-          throw new Error("Invalid Content-Length");
+          throw new Error("Invalid HTTP status line");
         }
 
-        isChunked = false;
-      } else {
-        throw new Error("Unknown way to determine the end of Body");
+        response = {
+          httpVersion,
+          statusCode: Number(statusCode),
+          statusText,
+          headers: headersArr,
+          body: null,
+        };
+
+        // Определяем, должен ли ответ содержать Body
+        const currentMethod = requestMethods[responsesReceived];
+
+        if (!currentMethod) {
+          throw new Error("Received unexpected HTTP response");
+        }
+
+        const hasNoBody =
+          currentMethod === "HEAD" || [204, 304].includes(response.statusCode);
+
+        if (hasNoBody) {
+          response.body = Buffer.alloc(0);
+
+          console.log(response);
+          console.log("Body:", response.body.toString());
+
+          responsesReceived++;
+
+          if (responsesReceived === expectedResponses) {
+            clearTimeout(requestTimeout);
+          }
+
+          // Удаляем обработанный Response вместе с Headers
+          responseBuffer = responseBuffer.subarray(separatorIdx + 4);
+
+          // Сбрасываем состояние
+          headersParsed = false;
+          contentLength = null;
+          isChunked = false;
+          response = null;
+
+          continue;
+        }
+
+        const transferEncodingHeader = headersArr.find(
+          (header) => header.name.toLowerCase() === "transfer-encoding",
+        );
+
+        const contentLengthHeader = headersArr.find(
+          (header) => header.name.toLowerCase() === "content-length",
+        );
+
+        if (transferEncodingHeader && contentLengthHeader) {
+          throw new Error(
+            "Response cannot contain both Transfer-Encoding and Content-Length",
+          );
+        }
+
+        if (transferEncodingHeader) {
+          if (transferEncodingHeader.value.toLowerCase() !== "chunked") {
+            throw new Error("Unsupported Transfer-Encoding");
+          }
+
+          isChunked = true;
+        } else if (contentLengthHeader) {
+          contentLength = Number(contentLengthHeader.value);
+
+          if (
+            !/^\d+$/.test(contentLengthHeader.value) ||
+            !Number.isSafeInteger(contentLength) ||
+            contentLength < 0
+          ) {
+            throw new Error("Invalid Content-Length");
+          }
+
+          isChunked = false;
+        } else {
+          throw new Error("Unknown way to determine the end of Body");
+        }
+
+        headersParsed = true;
       }
 
-      response = {
-        httpVersion,
-        statusCode: Number(statusCode),
-        statusText,
-        headers: headersArr,
-        body: null,
-      };
+      // Этап 2. Проверяем полноту Body
+      if (headersParsed) {
+        const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
+        const bodyStart = separatorIdx + 4;
 
-      headersParsed = true;
-    }
+        let body;
+        let bodyEnd;
 
-    // Этап 2. Проверяем полноту Body
-    if (headersParsed) {
-      const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
-      const bodyStart = separatorIdx + 4;
+        if (isChunked) {
+          const chunks = [];
+          let position = bodyStart;
+          let isComplete = false;
 
-      let body;
-      let bodyEnd;
+          while (true) {
+            // Ищем конец строки с размером chunk
+            const chunkSizeEnd = responseBuffer.indexOf(
+              Buffer.from("\r\n"),
+              position,
+            );
 
-      if (isChunked) {
-        const chunks = [];
-        let position = bodyStart;
-        let isComplete = false;
+            if (chunkSizeEnd === -1) break;
 
-        while (true) {
-          // Ищем конец строки с размером chunk
-          const chunkSizeEnd = responseBuffer.indexOf(
-            Buffer.from("\r\n"),
-            position,
-          );
+            const chunkSizeHex = responseBuffer
+              .subarray(position, chunkSizeEnd)
+              .toString();
 
-          if (chunkSizeEnd === -1) break;
-
-          const chunkSizeHex = responseBuffer
-            .subarray(position, chunkSizeEnd)
-            .toString();
-
-          if (!/^[0-9a-fA-F]+$/.test(chunkSizeHex)) {
-            throw new Error("Invalid chunk size");
-          }
-
-          const chunkSize = Number.parseInt(chunkSizeHex, 16);
-
-          if (!Number.isSafeInteger(chunkSize)) {
-            throw new Error("Invalid chunk size");
-          }
-
-          const chunkStart = chunkSizeEnd + 2;
-
-          // Нулевой chunk завершает Body
-          if (chunkSize === 0) {
-            if (responseBuffer.length < chunkStart + 2) break;
-
-            if (
-              responseBuffer[chunkStart] !== 13 ||
-              responseBuffer[chunkStart + 1] !== 10
-            ) {
-              throw new Error("Invalid final chunk");
+            if (!/^[0-9a-fA-F]+$/.test(chunkSizeHex)) {
+              throw new Error("Invalid chunk size");
             }
 
-            bodyEnd = chunkStart + 2;
-            isComplete = true;
+            const chunkSize = Number.parseInt(chunkSizeHex, 16);
+
+            if (!Number.isSafeInteger(chunkSize)) {
+              throw new Error("Invalid chunk size");
+            }
+
+            const chunkStart = chunkSizeEnd + 2;
+
+            // Нулевой chunk завершает Body
+            if (chunkSize === 0) {
+              if (responseBuffer.length < chunkStart + 2) break;
+
+              if (
+                responseBuffer[chunkStart] !== 13 ||
+                responseBuffer[chunkStart + 1] !== 10
+              ) {
+                throw new Error("Invalid final chunk");
+              }
+
+              bodyEnd = chunkStart + 2;
+              isComplete = true;
+              break;
+            }
+
+            const chunkEnd = chunkStart + chunkSize;
+
+            // Ждём, пока придёт весь chunk и завершающий CRLF
+            if (responseBuffer.length < chunkEnd + 2) break;
+
+            if (
+              responseBuffer[chunkEnd] !== 13 ||
+              responseBuffer[chunkEnd + 1] !== 10
+            ) {
+              throw new Error("Invalid chunk ending");
+            }
+
+            chunks.push(responseBuffer.subarray(chunkStart, chunkEnd));
+
+            position = chunkEnd + 2;
+          }
+
+          if (!isComplete) break;
+
+          body = Buffer.concat(chunks);
+        } else {
+          bodyEnd = bodyStart + contentLength;
+
+          if (responseBuffer.length < bodyEnd) {
             break;
           }
 
-          const chunkEnd = chunkStart + chunkSize;
-
-          // Ждём, пока придёт весь chunk и завершающий CRLF
-          if (responseBuffer.length < chunkEnd + 2) break;
-
-          if (
-            responseBuffer[chunkEnd] !== 13 ||
-            responseBuffer[chunkEnd + 1] !== 10
-          ) {
-            throw new Error("Invalid chunk ending");
-          }
-
-          chunks.push(responseBuffer.subarray(chunkStart, chunkEnd));
-
-          position = chunkEnd + 2;
+          body = responseBuffer.subarray(bodyStart, bodyEnd);
         }
 
-        if (!isComplete) break;
+        response.body = body;
 
-        body = Buffer.concat(chunks);
-      } else {
-        bodyEnd = bodyStart + contentLength;
+        console.log(response);
+        console.log("Body:", response.body.toString());
 
-        if (responseBuffer.length < bodyEnd) {
-          break;
+        responsesReceived++;
+
+        if (responsesReceived === expectedResponses) {
+          clearTimeout(requestTimeout);
         }
 
-        body = responseBuffer.subarray(bodyStart, bodyEnd);
+        // Этап 3. Удаляем обработанный Response
+        responseBuffer = responseBuffer.subarray(bodyEnd);
+
+        // Этап 4. Сбрасываем состояние
+        headersParsed = false;
+        contentLength = null;
+        isChunked = false;
+        response = null;
       }
-
-      response.body = body;
-
-      console.log(response);
-      console.log("Body:", response.body.toString());
-
-      responsesReceived++;
-
-      if (responsesReceived === expectedResponses) {
-        clearTimeout(requestTimeout);
-      }
-
-      // Этап 3. Удаляем обработанный Response
-      responseBuffer = responseBuffer.subarray(bodyEnd);
-
-      // Этап 4. Сбрасываем состояние
-      headersParsed = false;
-      contentLength = null;
-      isChunked = false;
-      response = null;
     }
+  } catch (error) {
+    console.error("HTTP parsing error:", error.message);
+    clearTimeout(requestTimeout);
+    socket.destroy();
   }
 });
 
@@ -243,4 +294,9 @@ socket.on("end", () => {
 socket.on("error", (error) => {
   clearTimeout(requestTimeout);
   console.error("Socket error:", error.message);
+});
+
+socket.on("close", (hadError) => {
+  clearTimeout(requestTimeout);
+  console.log("Socket closed. Had error:", hadError);
 });
