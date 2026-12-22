@@ -94,6 +94,21 @@ socket.on("data", (chunk) => {
           body: null,
         };
 
+        const isInformational =
+          response.statusCode >= 100 &&
+          response.statusCode <= 199 &&
+          response.statusCode !== 101;
+
+        if (isInformational) {
+          // Удаляем только Headers промежуточного ответа
+          responseBuffer = responseBuffer.subarray(separatorIdx + 4);
+
+          // Сбрасываем состояние
+          response = null;
+
+          continue;
+        }
+
         // Определяем, должен ли ответ содержать Body
         const currentMethod = requestMethods[responsesReceived];
 
