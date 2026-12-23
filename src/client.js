@@ -15,8 +15,14 @@ let response = null;
 let requestTimeout;
 
 let responsesReceived = 0;
-
 let isFinished = false;
+
+const requests = [
+  { method: "GET", path: "/users" },
+  { method: "GET", path: "/" },
+];
+
+const expectedResponses = requests.length;
 
 function finish() {
   if (isFinished) return;
@@ -24,31 +30,71 @@ function finish() {
   isFinished = true;
 
   clearTimeout(requestTimeout);
+
+  socket.end();
 }
 
-// Методы запросов в порядке отправки
-const requestMethods = ["GET"];
-const expectedResponses = requestMethods.length;
+function fail(message) {
+  if (isFinished) return;
+
+  isFinished = true;
+
+  clearTimeout(requestTimeout);
+
+  console.error(message);
+
+  socket.destroy();
+}
+
+function sendRequest(index) {
+  const request = requests[index];
+
+  if (!request) {
+    fail("Cannot send request: request does not exist");
+    return;
+  }
+
+  socket.write(
+    `${request.method} ${request.path} HTTP/1.1\r\n` +
+      "Host: localhost:8080\r\n" +
+      "Connection: keep-alive\r\n" +
+      "\r\n",
+  );
+}
+
+function resetResponseState() {
+  headersParsed = false;
+  contentLength = null;
+  isChunked = false;
+  isCloseDelimited = false;
+  response = null;
+}
+
+function handleCompletedResponse() {
+  responsesReceived++;
+
+  if (responsesReceived >= expectedResponses) {
+    finish();
+    return true;
+  }
+
+  sendRequest(responsesReceived);
+
+  return false;
+}
 
 socket.on("connect", () => {
-  // Общий таймаут ожидания HTTP-ответа
+  // Общий таймаут ожидания HTTP-ответов
   requestTimeout = setTimeout(() => {
-    console.error("HTTP response timeout");
-    socket.destroy();
+    fail("HTTP response timeout");
   }, 10000);
 
   // Таймаут бездействия TCP-сокета
   socket.setTimeout(5000, () => {
-    console.error("Socket inactivity timeout");
-    socket.destroy();
+    fail("Socket inactivity timeout");
   });
 
-  socket.write(
-    "GET /users HTTP/1.1\r\n" +
-      "Host: localhost:8080\r\n" +
-      "Connection: close\r\n" +
-      "\r\n",
-  );
+  sendRequest(0);
 });
 
 socket.on("data", (chunk) => {
@@ -68,6 +114,7 @@ socket.on("data", (chunk) => {
         const lines = headersBuffer.toString().split("\r\n");
 
         const statusLine = lines[0];
+
         const [httpVersion, statusCode, ...statusTextParts] =
           statusLine.split(" ");
 
@@ -104,6 +151,7 @@ socket.on("data", (chunk) => {
           body: null,
         };
 
+        // Обрабатываем промежуточные 1xx ответы
         const isInformational =
           response.statusCode >= 100 &&
           response.statusCode <= 199 &&
@@ -116,13 +164,14 @@ socket.on("data", (chunk) => {
           continue;
         }
 
-        // Определяем, должен ли ответ содержать Body
-        const currentMethod = requestMethods[responsesReceived];
+        // Определяем метод текущего запроса
+        const currentMethod = requests[responsesReceived]?.method;
 
         if (!currentMethod) {
           throw new Error("Received unexpected HTTP response");
         }
 
+        // Определяем, должен ли ответ содержать Body
         const hasNoBody =
           currentMethod === "HEAD" || [204, 304].includes(response.statusCode);
 
@@ -132,22 +181,15 @@ socket.on("data", (chunk) => {
           console.log(response);
           console.log("Body:", response.body.toString());
 
-          responsesReceived++;
-
           responseBuffer = responseBuffer.subarray(separatorIdx + 4);
 
-          headersParsed = false;
-          contentLength = null;
-          isChunked = false;
-          isCloseDelimited = false;
-          response = null;
+          resetResponseState();
 
-          if (responsesReceived === expectedResponses) {
-            finish();
+          if (handleCompletedResponse()) {
             break;
           }
 
-          continue;
+          break;
         }
 
         const transferEncodingHeader = headersArr.find(
@@ -208,7 +250,6 @@ socket.on("data", (chunk) => {
           let isComplete = false;
 
           while (true) {
-            // Ищем конец строки с размером chunk
             const chunkSizeEnd = responseBuffer.indexOf(
               Buffer.from("\r\n"),
               position,
@@ -245,12 +286,12 @@ socket.on("data", (chunk) => {
 
               bodyEnd = chunkStart + 2;
               isComplete = true;
+
               break;
             }
 
             const chunkEnd = chunkStart + chunkSize;
 
-            // Ждём, пока придёт весь chunk и завершающий CRLF
             if (responseBuffer.length < chunkEnd + 2) break;
 
             if (
@@ -283,32 +324,29 @@ socket.on("data", (chunk) => {
         console.log(response);
         console.log("Body:", response.body.toString());
 
-        responsesReceived++;
-
         // Этап 3. Удаляем обработанный Body
         responseBuffer = responseBuffer.subarray(bodyEnd);
 
         // Этап 4. Сбрасываем состояние
-        headersParsed = false;
-        contentLength = null;
-        isChunked = false;
-        isCloseDelimited = false;
-        response = null;
+        resetResponseState();
 
-        if (responsesReceived === expectedResponses) {
-          finish();
+        if (handleCompletedResponse()) {
           break;
         }
+
+        // Следующий HTTP-запрос отправлен.
+        // Ждём его ответ в следующем событии data.
+        break;
       }
     }
   } catch (error) {
-    finish();
-    console.error("HTTP parsing error:", error.message);
-    socket.destroy();
+    fail(`HTTP parsing error: ${error.message}`);
   }
 });
 
 socket.on("end", () => {
+  if (isFinished) return;
+
   // Close-delimited Body завершается при закрытии TCP-потока
   if (headersParsed && isCloseDelimited) {
     response.body = responseBuffer;
@@ -319,31 +357,35 @@ socket.on("end", () => {
     responsesReceived++;
 
     responseBuffer = Buffer.alloc(0);
-    headersParsed = false;
-    contentLength = null;
-    isChunked = false;
-    isCloseDelimited = false;
-    response = null;
+
+    resetResponseState();
   } else if (headersParsed || responseBuffer.length > 0) {
-    console.error("Connection closed before complete HTTP response");
+    fail("Connection closed before complete HTTP response");
+    return;
   }
 
+  // Проверяем, все ли ожидаемые ответы получены
   if (responsesReceived !== expectedResponses) {
-    console.error(
-      `Expected ${expectedResponses} responses, received ${responsesReceived}`,
+    fail(
+      `Connection closed unexpectedly: expected ${expectedResponses} responses, received ${responsesReceived}`,
     );
+
+    return;
   }
 
   finish();
 });
 
 socket.on("error", (error) => {
-  finish();
-  console.error("Socket error:", error.message);
+  fail(`Socket error: ${error.message}`);
 });
 
 socket.on("close", (hadError) => {
-  finish();
+  if (!isFinished) {
+    fail(
+      `Connection closed unexpectedly: received ${responsesReceived} of ${expectedResponses} responses`,
+    );
+  }
 
   console.log("Socket closed. Had error:", hadError);
 });
