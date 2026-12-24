@@ -1,21 +1,37 @@
 import net from "node:net";
+import fs from "node:fs";
+
+const MAX_CHUNK_SIZE_LINE = 1024;
+const MAX_TRAILERS_SIZE = 8 * 1024;
 
 const socket = net.connect({
   host: "localhost",
   port: 8080,
 });
 
+const fileStream = fs.createWriteStream("./response.txt", {
+  highWaterMark: 16 * 1024,
+});
+
 let responseBuffer = Buffer.alloc(0);
+
 let headersParsed = false;
-let contentLength = null;
-let isChunked = false;
-let isCloseDelimited = false;
+let bodyMode = null;
+let remainingBodySize = null;
+
+let chunkState = "size";
+let remainingChunkSize = null;
+
 let response = null;
+let responseConnectionClose = false;
 
 let requestTimeout;
 
 let responsesReceived = 0;
 let isFinished = false;
+let isFailed = false;
+let isPausedForBackpressure = false;
+let socketEnded = false;
 
 const requests = [
   { method: "GET", path: "/users" },
@@ -32,11 +48,13 @@ function finish() {
   clearTimeout(requestTimeout);
 
   socket.end();
+  fileStream.end();
 }
 
 function fail(message) {
-  if (isFinished) return;
+  if (isFailed) return;
 
+  isFailed = true;
   isFinished = true;
 
   clearTimeout(requestTimeout);
@@ -44,6 +62,7 @@ function fail(message) {
   console.error(message);
 
   socket.destroy();
+  fileStream.destroy();
 }
 
 function sendRequest(index) {
@@ -62,34 +81,493 @@ function sendRequest(index) {
   );
 }
 
+fileStream.on("finish", () => {
+  console.log("HTTP client finished successfully");
+});
+
 function resetResponseState() {
   headersParsed = false;
-  contentLength = null;
-  isChunked = false;
-  isCloseDelimited = false;
+  bodyMode = null;
+  remainingBodySize = null;
+
+  chunkState = "size";
+  remainingChunkSize = null;
+
   response = null;
+  responseConnectionClose = false;
 }
 
-function handleCompletedResponse() {
+function pauseForBackpressure() {
+  if (isPausedForBackpressure) return;
+
+  isPausedForBackpressure = true;
+
+  socket.pause();
+
+  console.log("Backpressure: socket paused");
+
+  fileStream.once("drain", () => {
+    if (isFinished || isFailed) return;
+
+    isPausedForBackpressure = false;
+
+    console.log("Backpressure: writable drained");
+
+    processBuffer();
+
+    if (isFinished || isPausedForBackpressure) return;
+
+    if (socketEnded) {
+      handleSocketEnd();
+      return;
+    }
+
+    socket.resume();
+  });
+}
+
+function writeBody(chunk) {
+  if (chunk.length === 0) return;
+
+  const canContinue = fileStream.write(chunk);
+
+  if (!canContinue) {
+    pauseForBackpressure();
+  }
+}
+
+function completeResponse() {
+  const shouldCloseConnection =
+    responseConnectionClose || bodyMode === "close-delimited";
+
+  console.log({
+    ...response,
+    body: "[streamed to response.txt]",
+  });
+
   responsesReceived++;
+
+  resetResponseState();
 
   if (responsesReceived >= expectedResponses) {
     finish();
-    return true;
+    return;
+  }
+
+  if (shouldCloseConnection) {
+    fail(
+      `Connection cannot be reused: received ${responsesReceived} of ${expectedResponses} responses`,
+    );
+
+    return;
   }
 
   sendRequest(responsesReceived);
+}
+
+function parseHeaders() {
+  const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
+
+  if (separatorIdx === -1) {
+    if (responseBuffer.length > 16 * 1024) {
+      throw new Error("Response headers too large");
+    }
+
+    return false;
+  }
+
+  if (separatorIdx > 16 * 1024) {
+    throw new Error("Response headers too large");
+  }
+
+  const headersBuffer = responseBuffer.subarray(0, separatorIdx);
+  const lines = headersBuffer.toString().split("\r\n");
+
+  const statusLine = lines[0];
+
+  const [httpVersion, statusCode, ...statusTextParts] = statusLine.split(" ");
+
+  const statusText = statusTextParts.join(" ");
+
+  if (
+    httpVersion !== "HTTP/1.1" ||
+    !/^\d{3}$/.test(statusCode) ||
+    statusText.length === 0
+  ) {
+    throw new Error("Invalid HTTP status line");
+  }
+
+  const headers = lines.slice(1).map((line) => {
+    const firstIdx = line.indexOf(":");
+
+    if (firstIdx === -1) {
+      throw new Error("Invalid response header");
+    }
+
+    const name = line.slice(0, firstIdx).trim();
+    const value = line.slice(firstIdx + 1).trim();
+
+    if (!name || !value) {
+      throw new Error("Invalid response header");
+    }
+
+    return { name, value };
+  });
+
+  response = {
+    httpVersion,
+    statusCode: Number(statusCode),
+    statusText,
+    headers,
+    body: null,
+  };
+
+  responseBuffer = responseBuffer.subarray(separatorIdx + 4);
+
+  if (response.statusCode === 101) {
+    throw new Error("HTTP protocol switching is not supported");
+  }
+
+  const isInformational =
+    response.statusCode >= 100 && response.statusCode <= 199;
+
+  if (isInformational) {
+    response = null;
+    return "informational";
+  }
+
+  const currentMethod = requests[responsesReceived]?.method;
+
+  if (!currentMethod) {
+    throw new Error("Received unexpected HTTP response");
+  }
+
+  const connectionHeader = headers.find(
+    (header) => header.name.toLowerCase() === "connection",
+  );
+
+  responseConnectionClose = connectionHeader
+    ? connectionHeader.value
+        .toLowerCase()
+        .split(",")
+        .map((value) => value.trim())
+        .includes("close")
+    : false;
+
+  const hasNoBody =
+    currentMethod === "HEAD" || [204, 304].includes(response.statusCode);
+
+  if (hasNoBody) {
+    bodyMode = "none";
+    return true;
+  }
+
+  const transferEncodingHeaders = headers.filter(
+    (header) => header.name.toLowerCase() === "transfer-encoding",
+  );
+
+  const contentLengthHeaders = headers.filter(
+    (header) => header.name.toLowerCase() === "content-length",
+  );
+
+  if (transferEncodingHeaders.length > 1 || contentLengthHeaders.length > 1) {
+    throw new Error("Duplicate response framing headers");
+  }
+
+  if (transferEncodingHeaders.length && contentLengthHeaders.length) {
+    throw new Error(
+      "Response cannot contain both Transfer-Encoding and Content-Length",
+    );
+  }
+
+  if (transferEncodingHeaders.length) {
+    const transferEncoding = transferEncodingHeaders[0].value.toLowerCase();
+
+    if (transferEncoding !== "chunked") {
+      throw new Error("Unsupported Transfer-Encoding");
+    }
+
+    bodyMode = "chunked";
+  } else if (contentLengthHeaders.length) {
+    const value = contentLengthHeaders[0].value;
+
+    const size = Number(value);
+
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(size) || size < 0) {
+      throw new Error("Invalid Content-Length");
+    }
+
+    bodyMode = "content-length";
+    remainingBodySize = size;
+  } else {
+    bodyMode = "close-delimited";
+  }
+
+  headersParsed = true;
+
+  return true;
+}
+
+function processContentLengthBody() {
+  const bytesToWrite = Math.min(remainingBodySize, responseBuffer.length);
+
+  if (bytesToWrite === 0) return false;
+
+  const bodyChunk = responseBuffer.subarray(0, bytesToWrite);
+
+  responseBuffer = responseBuffer.subarray(bytesToWrite);
+
+  remainingBodySize -= bytesToWrite;
+
+  writeBody(bodyChunk);
+
+  return true;
+}
+
+function processChunkedBody() {
+  while (!isFinished && !isPausedForBackpressure) {
+    if (chunkState === "size") {
+      const lineEnd = responseBuffer.indexOf(Buffer.from("\r\n"));
+
+      if (lineEnd === -1) {
+        if (responseBuffer.length > MAX_CHUNK_SIZE_LINE) {
+          throw new Error("Chunk size line too large");
+        }
+
+        return false;
+      }
+
+      if (lineEnd > MAX_CHUNK_SIZE_LINE) {
+        throw new Error("Chunk size line too large");
+      }
+
+      const sizeLine = responseBuffer.subarray(0, lineEnd).toString();
+
+      const sizeValue = sizeLine.split(";")[0].trim();
+
+      if (!/^[0-9a-fA-F]+$/.test(sizeValue)) {
+        throw new Error("Invalid chunk size");
+      }
+
+      remainingChunkSize = Number.parseInt(sizeValue, 16);
+
+      if (!Number.isSafeInteger(remainingChunkSize)) {
+        throw new Error("Invalid chunk size");
+      }
+
+      responseBuffer = responseBuffer.subarray(lineEnd + 2);
+
+      if (remainingChunkSize === 0) {
+        chunkState = "trailers";
+      } else {
+        chunkState = "data";
+      }
+
+      continue;
+    }
+
+    if (chunkState === "data") {
+      const bytesToWrite = Math.min(remainingChunkSize, responseBuffer.length);
+
+      if (bytesToWrite === 0) return false;
+
+      const bodyChunk = responseBuffer.subarray(0, bytesToWrite);
+
+      responseBuffer = responseBuffer.subarray(bytesToWrite);
+
+      remainingChunkSize -= bytesToWrite;
+
+      writeBody(bodyChunk);
+
+      if (remainingChunkSize === 0) {
+        chunkState = "data-ending";
+      }
+
+      continue;
+    }
+
+    if (chunkState === "data-ending") {
+      if (responseBuffer.length < 2) return false;
+
+      if (responseBuffer[0] !== 13 || responseBuffer[1] !== 10) {
+        throw new Error("Invalid chunk ending");
+      }
+
+      responseBuffer = responseBuffer.subarray(2);
+
+      chunkState = "size";
+
+      continue;
+    }
+
+    if (chunkState === "trailers") {
+      // Пустая секция trailers: 0\r\n\r\n
+      if (
+        responseBuffer.length >= 2 &&
+        responseBuffer[0] === 13 &&
+        responseBuffer[1] === 10
+      ) {
+        responseBuffer = responseBuffer.subarray(2);
+
+        return true;
+      }
+
+      const trailersEnd = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
+
+      if (trailersEnd === -1) {
+        if (responseBuffer.length > MAX_TRAILERS_SIZE) {
+          throw new Error("Trailers section too large");
+        }
+
+        return false;
+      }
+
+      if (trailersEnd > MAX_TRAILERS_SIZE) {
+        throw new Error("Trailers section too large");
+      }
+
+      const trailersBuffer = responseBuffer.subarray(0, trailersEnd);
+
+      const trailerLines = trailersBuffer.toString().split("\r\n");
+
+      for (const line of trailerLines) {
+        const firstIdx = line.indexOf(":");
+
+        if (firstIdx === -1) {
+          throw new Error("Invalid trailer header");
+        }
+
+        const name = line.slice(0, firstIdx).trim();
+        const forbiddenTrailerHeaders = [
+          "content-length",
+          "transfer-encoding",
+          "host",
+          "connection",
+        ];
+
+        if (forbiddenTrailerHeaders.includes(name.toLowerCase())) {
+          throw new Error("Forbidden trailer header");
+        }
+
+        const value = line.slice(firstIdx + 1).trim();
+
+        if (!name || !value) {
+          throw new Error("Invalid trailer header");
+        }
+      }
+
+      responseBuffer = responseBuffer.subarray(trailersEnd + 4);
+
+      return true;
+    }
+  }
 
   return false;
 }
 
+function processBuffer() {
+  if (isFinished || isPausedForBackpressure) return;
+
+  try {
+    while (!isFinished && !isPausedForBackpressure) {
+      if (!headersParsed) {
+        const result = parseHeaders();
+
+        if (result === false) break;
+
+        if (result === "informational") {
+          continue;
+        }
+
+        if (bodyMode === "none") {
+          completeResponse();
+          continue;
+        }
+      }
+
+      if (bodyMode === "content-length") {
+        processContentLengthBody();
+
+        if (isPausedForBackpressure) break;
+
+        if (remainingBodySize > 0) break;
+
+        completeResponse();
+
+        continue;
+      }
+
+      if (bodyMode === "chunked") {
+        const isComplete = processChunkedBody();
+
+        if (isPausedForBackpressure) break;
+
+        if (!isComplete) break;
+
+        completeResponse();
+
+        continue;
+      }
+
+      if (bodyMode === "close-delimited") {
+        if (responseBuffer.length === 0) break;
+
+        const bodyChunk = responseBuffer;
+
+        responseBuffer = Buffer.alloc(0);
+
+        writeBody(bodyChunk);
+
+        break;
+      }
+
+      break;
+    }
+  } catch (error) {
+    fail(`HTTP parsing error: ${error.message}`);
+  }
+}
+
+function handleSocketEnd() {
+  if (isFinished || isPausedForBackpressure) return;
+
+  if (headersParsed && bodyMode === "close-delimited") {
+    if (responseBuffer.length > 0) {
+      const bodyChunk = responseBuffer;
+
+      responseBuffer = Buffer.alloc(0);
+
+      writeBody(bodyChunk);
+
+      if (isPausedForBackpressure) return;
+    }
+
+    completeResponse();
+
+    return;
+  }
+
+  if (headersParsed || responseBuffer.length > 0) {
+    fail("Connection closed before complete HTTP response");
+    return;
+  }
+
+  if (responsesReceived !== expectedResponses) {
+    fail(
+      `Connection closed unexpectedly: expected ${expectedResponses} responses, received ${responsesReceived}`,
+    );
+
+    return;
+  }
+
+  finish();
+}
+
 socket.on("connect", () => {
-  // Общий таймаут ожидания HTTP-ответов
   requestTimeout = setTimeout(() => {
     fail("HTTP response timeout");
   }, 10000);
 
-  // Таймаут бездействия TCP-сокета
   socket.setTimeout(5000, () => {
     fail("Socket inactivity timeout");
   });
@@ -100,280 +578,15 @@ socket.on("connect", () => {
 socket.on("data", (chunk) => {
   if (isFinished) return;
 
-  try {
-    responseBuffer = Buffer.concat([responseBuffer, chunk]);
+  responseBuffer = Buffer.concat([responseBuffer, chunk]);
 
-    while (true) {
-      // Этап 1. Разбираем Headers
-      if (!headersParsed) {
-        const separatorIdx = responseBuffer.indexOf(Buffer.from("\r\n\r\n"));
-
-        if (separatorIdx === -1) break;
-
-        const headersBuffer = responseBuffer.subarray(0, separatorIdx);
-        const lines = headersBuffer.toString().split("\r\n");
-
-        const statusLine = lines[0];
-
-        const [httpVersion, statusCode, ...statusTextParts] =
-          statusLine.split(" ");
-
-        const statusText = statusTextParts.join(" ");
-
-        const headerLines = lines.slice(1);
-
-        const headersArr = headerLines.map((line) => {
-          const firstIdx = line.indexOf(":");
-
-          if (firstIdx === -1) {
-            throw new Error("Invalid response header");
-          }
-
-          const name = line.slice(0, firstIdx).trim();
-          const value = line.slice(firstIdx + 1).trim();
-
-          return { name, value };
-        });
-
-        if (
-          httpVersion !== "HTTP/1.1" ||
-          !/^\d{3}$/.test(statusCode) ||
-          statusText.length === 0
-        ) {
-          throw new Error("Invalid HTTP status line");
-        }
-
-        response = {
-          httpVersion,
-          statusCode: Number(statusCode),
-          statusText,
-          headers: headersArr,
-          body: null,
-        };
-
-        // Обрабатываем промежуточные 1xx ответы
-        const isInformational =
-          response.statusCode >= 100 &&
-          response.statusCode <= 199 &&
-          response.statusCode !== 101;
-
-        if (isInformational) {
-          responseBuffer = responseBuffer.subarray(separatorIdx + 4);
-          response = null;
-
-          continue;
-        }
-
-        // Определяем метод текущего запроса
-        const currentMethod = requests[responsesReceived]?.method;
-
-        if (!currentMethod) {
-          throw new Error("Received unexpected HTTP response");
-        }
-
-        // Определяем, должен ли ответ содержать Body
-        const hasNoBody =
-          currentMethod === "HEAD" || [204, 304].includes(response.statusCode);
-
-        if (hasNoBody) {
-          response.body = Buffer.alloc(0);
-
-          console.log(response);
-          console.log("Body:", response.body.toString());
-
-          responseBuffer = responseBuffer.subarray(separatorIdx + 4);
-
-          resetResponseState();
-
-          if (handleCompletedResponse()) {
-            break;
-          }
-
-          break;
-        }
-
-        const transferEncodingHeader = headersArr.find(
-          (header) => header.name.toLowerCase() === "transfer-encoding",
-        );
-
-        const contentLengthHeader = headersArr.find(
-          (header) => header.name.toLowerCase() === "content-length",
-        );
-
-        if (transferEncodingHeader && contentLengthHeader) {
-          throw new Error(
-            "Response cannot contain both Transfer-Encoding and Content-Length",
-          );
-        }
-
-        if (transferEncodingHeader) {
-          if (transferEncodingHeader.value.toLowerCase() !== "chunked") {
-            throw new Error("Unsupported Transfer-Encoding");
-          }
-
-          isChunked = true;
-          isCloseDelimited = false;
-        } else if (contentLengthHeader) {
-          contentLength = Number(contentLengthHeader.value);
-
-          if (
-            !/^\d+$/.test(contentLengthHeader.value) ||
-            !Number.isSafeInteger(contentLength) ||
-            contentLength < 0
-          ) {
-            throw new Error("Invalid Content-Length");
-          }
-
-          isChunked = false;
-          isCloseDelimited = false;
-        } else {
-          isCloseDelimited = true;
-        }
-
-        headersParsed = true;
-
-        // Удаляем Headers, оставляем только Body
-        responseBuffer = responseBuffer.subarray(separatorIdx + 4);
-      }
-
-      // Этап 2. Проверяем полноту Body
-      if (headersParsed) {
-        // Close-delimited: ждём закрытия TCP-соединения
-        if (isCloseDelimited) break;
-
-        let body;
-        let bodyEnd;
-
-        if (isChunked) {
-          const chunks = [];
-          let position = 0;
-          let isComplete = false;
-
-          while (true) {
-            const chunkSizeEnd = responseBuffer.indexOf(
-              Buffer.from("\r\n"),
-              position,
-            );
-
-            if (chunkSizeEnd === -1) break;
-
-            const chunkSizeHex = responseBuffer
-              .subarray(position, chunkSizeEnd)
-              .toString();
-
-            if (!/^[0-9a-fA-F]+$/.test(chunkSizeHex)) {
-              throw new Error("Invalid chunk size");
-            }
-
-            const chunkSize = Number.parseInt(chunkSizeHex, 16);
-
-            if (!Number.isSafeInteger(chunkSize)) {
-              throw new Error("Invalid chunk size");
-            }
-
-            const chunkStart = chunkSizeEnd + 2;
-
-            // Нулевой chunk завершает Body
-            if (chunkSize === 0) {
-              if (responseBuffer.length < chunkStart + 2) break;
-
-              if (
-                responseBuffer[chunkStart] !== 13 ||
-                responseBuffer[chunkStart + 1] !== 10
-              ) {
-                throw new Error("Invalid final chunk");
-              }
-
-              bodyEnd = chunkStart + 2;
-              isComplete = true;
-
-              break;
-            }
-
-            const chunkEnd = chunkStart + chunkSize;
-
-            if (responseBuffer.length < chunkEnd + 2) break;
-
-            if (
-              responseBuffer[chunkEnd] !== 13 ||
-              responseBuffer[chunkEnd + 1] !== 10
-            ) {
-              throw new Error("Invalid chunk ending");
-            }
-
-            chunks.push(responseBuffer.subarray(chunkStart, chunkEnd));
-
-            position = chunkEnd + 2;
-          }
-
-          if (!isComplete) break;
-
-          body = Buffer.concat(chunks);
-        } else {
-          bodyEnd = contentLength;
-
-          if (responseBuffer.length < bodyEnd) {
-            break;
-          }
-
-          body = responseBuffer.subarray(0, bodyEnd);
-        }
-
-        response.body = body;
-
-        console.log(response);
-        console.log("Body:", response.body.toString());
-
-        // Этап 3. Удаляем обработанный Body
-        responseBuffer = responseBuffer.subarray(bodyEnd);
-
-        // Этап 4. Сбрасываем состояние
-        resetResponseState();
-
-        if (handleCompletedResponse()) {
-          break;
-        }
-
-        // Следующий HTTP-запрос отправлен.
-        // Ждём его ответ в следующем событии data.
-        break;
-      }
-    }
-  } catch (error) {
-    fail(`HTTP parsing error: ${error.message}`);
-  }
+  processBuffer();
 });
 
 socket.on("end", () => {
-  if (isFinished) return;
+  socketEnded = true;
 
-  // Close-delimited Body завершается при закрытии TCP-потока
-  if (headersParsed && isCloseDelimited) {
-    response.body = responseBuffer;
-
-    console.log(response);
-    console.log("Body:", response.body.toString());
-
-    responsesReceived++;
-
-    responseBuffer = Buffer.alloc(0);
-
-    resetResponseState();
-  } else if (headersParsed || responseBuffer.length > 0) {
-    fail("Connection closed before complete HTTP response");
-    return;
-  }
-
-  // Проверяем, все ли ожидаемые ответы получены
-  if (responsesReceived !== expectedResponses) {
-    fail(
-      `Connection closed unexpectedly: expected ${expectedResponses} responses, received ${responsesReceived}`,
-    );
-
-    return;
-  }
-
-  finish();
+  handleSocketEnd();
 });
 
 socket.on("error", (error) => {
@@ -388,4 +601,8 @@ socket.on("close", (hadError) => {
   }
 
   console.log("Socket closed. Had error:", hadError);
+});
+
+fileStream.on("error", (error) => {
+  fail(`File stream error: ${error.message}`);
 });
